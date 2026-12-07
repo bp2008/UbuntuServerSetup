@@ -39,7 +39,7 @@ Running the script again is safe: it shows the same menu, and the files it manag
 Run these commands on a new Ubuntu Server instance:
 
 ```
-wget https://raw.githubusercontent.com/bp2008/UbuntuServerSetup/main/initialsetup.sh
+wget -O initialsetup.sh https://raw.githubusercontent.com/bp2008/UbuntuServerSetup/main/initialsetup.sh
 chmod u+x initialsetup.sh
 sudo ./initialsetup.sh
 ```

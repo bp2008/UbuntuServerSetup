@@ -335,16 +335,24 @@ read_key() {
     esac
 }
 
+# draw_menu [snapshot]: draws the menu screen. With "snapshot", prints just the options as
+# they were chosen (no cursor, keys or buttons), so they stay in the terminal's scrollback.
 draw_menu() {
-    local buf="" i key text box style line_style help
-    buf+=$'\e[H\e[2J'
+    local snapshot=0 buf="" i key text box style line_style help cursor=$CURSOR
+    [[ $1 == snapshot ]] && snapshot=1 cursor=-1
+    (( snapshot )) || buf+=$'\e[H\e[2J'
     buf+="${C_BOLD}Ubuntu Server Setup${C_OFF}"
     (( DRY_RUN )) && buf+="  ${C_YEL}(dry run: nothing will be changed)${C_OFF}"
-    buf+=$'\n'"${C_DIM}Up/Down: move   Space: on/off   Enter: edit value   a: review and apply   q: quit${C_OFF}"$'\n\n'
+    if (( snapshot )); then
+        buf+=" - options chosen:"$'\n\n'
+    else
+        buf+=$'\n'"${C_DIM}Up/Down: move   Space: on/off   Enter: edit value   a: review and apply   q: quit${C_OFF}"$'\n\n'
+    fi
 
     for i in "${!NAV[@]}"; do
         key=${NAV[$i]}
         style=""
+        (( snapshot )) && [[ $key == __* ]] && continue
         case $key in
             __apply) buf+=$'\n'; text="[ Review and apply ]" ;;
             __quit)  text="[ Quit without changes ]" ;;
@@ -362,17 +370,25 @@ draw_menu() {
                 if [[ -n ${UNAVAILABLE[$key]} ]] || ! is_active "$key"; then style=$C_DIM; fi
                 ;;
         esac
-        if (( i == CURSOR )); then line_style=$C_REV; else line_style=$style; fi
+        if (( i == cursor )); then line_style=$C_REV; else line_style=$style; fi
         # Make automatic reboots hard to miss
         if [[ $key == reboot ]] && is_enabled reboot; then
             text=${text/Reboot/${C_BOLD}${C_YEL}Reboot${C_OFF}${line_style}}
         fi
-        if (( i == CURSOR )); then
+        if (( i == cursor )); then
             buf+="${line_style}> ${text} ${C_OFF}"$'\n'
         else
             buf+="  ${line_style}${text}${C_OFF}"$'\n'
         fi
     done
+
+    if (( snapshot )); then
+        for key in "${ORDER[@]}"; do
+            [[ -n ${UNAVAILABLE[$key]} ]] && buf+=$'\n'"  ${LABEL[$key]}: ${UNAVAILABLE[$key]}"$'\n'
+        done
+        printf '%s' "$buf"
+        return
+    fi
 
     key=${NAV[$CURSOR]}
     case $key in
@@ -828,6 +844,7 @@ main() {
             echo "No changes made."
             exit 0
         fi
+        draw_menu snapshot   # the menu itself vanishes with the alternate screen
         show_plan
         read -r -p "Apply these changes? [y/N] " answer
         [[ $answer =~ ^[Yy] ]] && break
