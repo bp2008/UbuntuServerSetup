@@ -20,6 +20,11 @@ UU_PACKAGE_CONF=/etc/apt/apt.conf.d/50unattended-upgrades       # owned by the p
 UU_AUTO_CONF=/etc/apt/apt.conf.d/20auto-upgrades                # written by the package
 UU_LOCAL_CONF=/etc/apt/apt.conf.d/52unattended-upgrades-local   # ours
 UPGRADE_TIMER_DROPIN=/etc/systemd/system/apt-daily-upgrade.timer.d/initialsetup.conf
+
+# The systemd jobs that run automatic updates: apt-daily refreshes the package lists and
+# apt-daily-upgrade runs unattended-upgrades. The timers start the services.
+APT_TIMERS=(apt-daily.timer apt-daily-upgrade.timer)
+APT_UNITS=(apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service)
 BACKUP_DIR=/var/backups/initialsetup
 
 DRY_RUN=0
@@ -496,6 +501,12 @@ show_plan() {
         info "Automatic updates: leave the current setup untouched"
     else
         info "Automatic updates: enable unattended-upgrades"
+        local problems line
+        problems=$(apt_unit_problems)
+        if [[ -n $problems ]]; then
+            info "  - ${C_YEL}turn the update jobs back on. They're switched off, so automatic updates aren't running now:${C_OFF}"
+            while IFS= read -r line; do info "      $line"; done <<< "$problems"
+        fi
         if is_on regular; then
             info "  - install security and non-security (-updates) updates"
         else
@@ -648,8 +659,68 @@ EOF
         info "Returning the daily upgrade to Ubuntu's default time"
         remove_file "$UPGRADE_TIMER_DROPIN"
     fi
+    enable_apt_units
+}
+
+# Prints systemd's enabled state for a unit: enabled, disabled, static, masked, ...
+unit_state() {
+    systemctl is-enabled "$1" 2>/dev/null
+}
+
+# Prints one line for each update job that is switched off, or nothing if all are on.
+apt_unit_problems() {
+    local unit state
+    command -v systemctl >/dev/null 2>&1 || return 0
+    for unit in "${APT_UNITS[@]}"; do
+        state=$(unit_state "$unit")
+        case $state in
+            masked|masked-runtime)
+                echo "$unit is masked (switched off completely)" ;;
+            enabled|static|indirect|generated|alias|"")
+                ;;   # fine, or not installed (reported later if a timer is missing)
+            *)
+                [[ $unit == *.timer ]] && echo "$unit is $state (won't start at boot)" ;;
+        esac
+    done
+}
+
+# Unmasks and enables the update jobs, then checks that both timers are really running.
+enable_apt_units() {
+    local unit state timer was_off=()
+    for unit in "${APT_UNITS[@]}"; do
+        state=$(unit_state "$unit")
+        case $state in
+            masked)         info "Unmasking $unit"; run systemctl unmask "$unit" ;;
+            masked-runtime) info "Unmasking $unit"; run systemctl unmask --runtime "$unit" ;;
+        esac
+        [[ $unit == *.timer && $state != enabled ]] && was_off+=("$unit")
+    done
+
+    # A timer that was off has missed runs, and systemd starts a missed run as soon as the
+    # timer is turned on. Mark the upgrade timer as just run, so the first upgrade (and any
+    # reboot it needs) happens at the scheduled time instead of right now.
+    if [[ " ${was_off[*]} " == *" apt-daily-upgrade.timer "* ]]; then
+        run mkdir -p /var/lib/systemd/timers
+        run touch /var/lib/systemd/timers/stamp-apt-daily-upgrade.timer
+    fi
+
     run systemctl daemon-reload
-    run systemctl restart apt-daily-upgrade.timer || warn "Could not restart apt-daily-upgrade.timer"
+    (( ${#was_off[@]} )) && info "Enabling ${was_off[*]}"
+    run systemctl enable --now "${APT_TIMERS[@]}" ||
+        error "Could not enable ${APT_TIMERS[*]}"
+    # Pick up any change to the schedule
+    run systemctl restart apt-daily-upgrade.timer ||
+        error "Could not restart apt-daily-upgrade.timer"
+    (( DRY_RUN )) && return 0
+
+    for timer in "${APT_TIMERS[@]}"; do
+        state=$(unit_state "$timer")
+        if [[ $state != enabled ]] || ! systemctl is-active --quiet "$timer"; then
+            error "$timer is ${state:-missing} and $(systemctl is-active "$timer" 2>/dev/null), so automatic updates won't run. Check it with: systemctl status $timer"
+        fi
+    done
+    info "Next runs:"
+    systemctl list-timers "${APT_TIMERS[@]}" --no-pager 2>/dev/null | sed 's/^/  /'
 }
 
 # Edits netplan and validates it. The change is applied later by schedule_netplan_apply.
