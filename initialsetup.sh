@@ -24,6 +24,7 @@ BACKUP_DIR=/var/backups/initialsetup
 
 DRY_RUN=0
 NETPLAN_APPLY_PENDING=0
+IN_ALT_SCREEN=0
 BACKUP_PATH=""
 WARNINGS=()
 ERRORS=()
@@ -125,11 +126,40 @@ netplan_has_mac_identifier() {
     grep -qE '^[[:space:]]*dhcp-identifier:[[:space:]]*mac[[:space:]]*(#.*)?$' "$1"
 }
 
+# True if cloud-init generates this machine's network config. Cloud images usually
+# regenerate it from the provider's metadata at every boot, so editing it is pointless at
+# best. Installs from the Ubuntu Server ISO turn cloud-init's networking off.
+cloud_init_manages_network() {
+    local f
+    [[ -f /etc/netplan/50-cloud-init.yaml ]] || return 1
+    command -v cloud-init >/dev/null 2>&1 || return 1
+    [[ -e /etc/cloud/cloud-init.disabled ]] && return 1
+    grep -qE '(^| )(cloud-init|network-config)=disabled( |$)' /proc/cmdline 2>/dev/null && return 1
+    for f in /etc/cloud/cloud.cfg /etc/cloud/cloud.cfg.d/*.cfg; do
+        [[ -f $f ]] || continue
+        # network: {config: disabled}, in flow or block style
+        if grep -q 'network' "$f" && grep -qE '^[^#]*config:[[:space:]]*disabled' "$f"; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Prints why the DHCP option can't be used on this machine, or nothing if it can.
+dhcp_unavailable_reason() {
+    if cloud_init_manages_network; then
+        echo "Not available: cloud-init manages this machine's network config (/etc/netplan/50-cloud-init.yaml) and would overwrite changes. Change DHCP settings through cloud-init or your provider."
+    elif ! find_netplan_file >/dev/null; then
+        echo "Not available: no file in /etc/netplan has 'dhcp4: true', so this machine doesn't seem to use DHCP through netplan."
+    fi
+}
+
 # ---- Menu items ------------------------------------------------------------------------
 # KIND is toggle, timezone, time or minutes. PARENT is the item this one depends on: it is
-# only shown as active, and only applied, while every parent is on.
+# only shown as active, and only applied, while every parent is on. UNAVAILABLE holds why
+# an item can't be used on this machine; such an item stays off.
 ORDER=(timezone updates regular cleanup upgrade_time upgrade_delay reboot dhcp)
-declare -A LABEL KIND PARENT ON VALUE HELP
+declare -A LABEL KIND PARENT ON VALUE HELP UNAVAILABLE
 
 define_items() {
     local cur_tz
@@ -170,6 +200,11 @@ define_items() {
     LABEL[dhcp]="Use MAC address as DHCP client identifier"
     KIND[dhcp]=toggle; PARENT[dhcp]=""; ON[dhcp]=1
     HELP[dhcp]="Keeps DHCP reservations tied to the MAC. Applied last: the IP may change and SSH may drop."
+    UNAVAILABLE[dhcp]=$(dhcp_unavailable_reason)
+    if [[ -n ${UNAVAILABLE[dhcp]} ]]; then
+        ON[dhcp]=0
+        HELP[dhcp]=${UNAVAILABLE[dhcp]}
+    fi
 }
 
 is_on() { [[ ${ON[$1]} == 1 ]]; }
@@ -266,6 +301,7 @@ move_cursor() {
 }
 
 toggle_item() {
+    [[ -n ${UNAVAILABLE[$1]} ]] && return
     if is_on "$1"; then ON[$1]=0; else ON[$1]=1; fi
 }
 
@@ -295,7 +331,7 @@ read_key() {
 }
 
 draw_menu() {
-    local buf="" i key text box style help
+    local buf="" i key text box style line_style help
     buf+=$'\e[H\e[2J'
     buf+="${C_BOLD}Ubuntu Server Setup${C_OFF}"
     (( DRY_RUN )) && buf+="  ${C_YEL}(dry run: nothing will be changed)${C_OFF}"
@@ -308,18 +344,28 @@ draw_menu() {
             __apply) buf+=$'\n'; text="[ Review and apply ]" ;;
             __quit)  text="[ Quit without changes ]" ;;
             *)
-                if is_on "$key"; then box="[x]"; else box="[ ]"; fi
+                if [[ -n ${UNAVAILABLE[$key]} ]]; then box="[-]"
+                elif is_on "$key"; then box="[x]"
+                else box="[ ]"
+                fi
                 printf -v text '%*s%s %s' $(( $(item_depth "$key") * 4 )) "" "$box" "${LABEL[$key]}"
-                if [[ ${KIND[$key]} != toggle ]]; then
+                if [[ -n ${UNAVAILABLE[$key]} ]]; then
+                    printf -v text '%-48s %s' "$text" "(not available)"
+                elif [[ ${KIND[$key]} != toggle ]]; then
                     printf -v text '%-48s %s' "$text" "$(format_value "$key")"
                 fi
-                is_active "$key" || style=$C_DIM
+                if [[ -n ${UNAVAILABLE[$key]} ]] || ! is_active "$key"; then style=$C_DIM; fi
                 ;;
         esac
+        if (( i == CURSOR )); then line_style=$C_REV; else line_style=$style; fi
+        # Make automatic reboots hard to miss
+        if [[ $key == reboot ]] && is_enabled reboot; then
+            text=${text/Reboot/${C_BOLD}${C_YEL}Reboot${C_OFF}${line_style}}
+        fi
         if (( i == CURSOR )); then
-            buf+="${C_REV}> ${text} ${C_OFF}"$'\n'
+            buf+="${line_style}> ${text} ${C_OFF}"$'\n'
         else
-            buf+="  ${style}${text}${C_OFF}"$'\n'
+            buf+="  ${line_style}${text}${C_OFF}"$'\n'
         fi
     done
 
@@ -356,10 +402,28 @@ edit_value() {
 
 # Returns 0 to apply, 1 to quit.
 run_menu() {
-    local key
+    local rc
     NAV=("${ORDER[@]}" __apply __quit)
     selectable "$CURSOR" || CURSOR=0
+    # Draw on the terminal's alternate screen, like nano or less do, so the redraws don't
+    # fill the scrollback and the shell's screen comes back when the menu closes.
+    enter_alt_screen
     hide_cursor
+    menu_loop
+    rc=$?
+    show_cursor
+    leave_alt_screen
+    return $rc
+}
+
+enter_alt_screen() { printf '\e[?1049h'; IN_ALT_SCREEN=1; }
+leave_alt_screen() {
+    (( IN_ALT_SCREEN )) && printf '\e[?1049l'
+    IN_ALT_SCREEN=0
+}
+
+menu_loop() {
+    local key
     while true; do
         draw_menu
         read_key
@@ -370,8 +434,8 @@ run_menu() {
             space) [[ $key != __* ]] && toggle_item "$key" ;;
             enter)
                 case $key in
-                    __apply) show_cursor; return 0 ;;
-                    __quit)  show_cursor; return 1 ;;
+                    __apply) return 0 ;;
+                    __quit)  return 1 ;;
                     *)
                         if [[ ${KIND[$key]} == toggle ]]; then
                             toggle_item "$key"
@@ -381,8 +445,8 @@ run_menu() {
                         ;;
                 esac
                 ;;
-            apply) show_cursor; return 0 ;;
-            quit)  show_cursor; return 1 ;;
+            apply) return 0 ;;
+            quit)  return 1 ;;
         esac
     done
 }
@@ -408,10 +472,14 @@ reboot_timing_note() {
     fi
 }
 
+reboot_warning() {
+    printf '%s%sAUTOMATIC REBOOTS:%s%s this server will reboot itself at %s whenever an update requires it%s' \
+        "$C_BOLD" "$C_YEL" "$C_OFF" "$C_YEL" "${VALUE[reboot]}" "$C_OFF"
+}
+
 show_plan() {
     local cur_tz f note
     cur_tz=$(current_timezone)
-    printf '\e[H\e[2J'
     heading "Planned changes"
     (( DRY_RUN )) && info "${C_YEL}Dry run: nothing will actually be changed.${C_OFF}"
     echo
@@ -448,7 +516,7 @@ show_plan() {
             info "  - run daily at Ubuntu's default time (06:00, plus up to 60 minutes)"
         fi
         if is_on reboot; then
-            info "  - reboot at ${VALUE[reboot]} when an update requires it"
+            info "  - $(reboot_warning)"
             note=$(reboot_timing_note)
             [[ -n $note ]] && info "    ${C_YEL}Note:${C_OFF} $note"
         else
@@ -456,7 +524,9 @@ show_plan() {
         fi
     fi
 
-    if ! is_on dhcp; then
+    if [[ -n ${UNAVAILABLE[dhcp]} ]]; then
+        info "Network: no change. The DHCP client identifier option isn't available: ${UNAVAILABLE[dhcp]#Not available: }"
+    elif ! is_on dhcp; then
         info "Network: no change"
     elif ! f=$(find_netplan_file); then
         info "Network: ${C_YEL}no file in /etc/netplan has 'dhcp4: true', so the DHCP step will be skipped${C_OFF}"
@@ -602,6 +672,8 @@ apply_dhcp() {
         # Add the setting under each "dhcp4: true", at the same indentation
         run sed -i -E 's/^([[:space:]]*)(dhcp4:[[:space:]]*(true|yes)[[:space:]]*(#.*)?)$/\1\2\n\1dhcp-identifier: mac/' "$f"
     fi
+    # netplan warns about configs that other users can read
+    run chmod 600 "$f"
 
     if (( ! DRY_RUN )) && ! netplan generate; then
         cp -p "$BACKUP_PATH" "$f"
@@ -641,6 +713,10 @@ print_summary() {
         for item in "${WARNINGS[@]}"; do info "  - $item"; done
     fi
     (( ${#ERRORS[@]} + ${#WARNINGS[@]} == 0 )) && info "${C_GRN}Setup completed.${C_OFF}"
+    if is_enabled reboot; then
+        echo
+        info "$(reboot_warning)."
+    fi
 }
 
 # ---- Main ------------------------------------------------------------------------------
@@ -672,13 +748,12 @@ main() {
         [[ $answer =~ ^[Yy] ]] || exit 1
     fi
 
-    trap 'show_cursor; stty echo 2>/dev/null' EXIT
+    trap 'show_cursor; leave_alt_screen; stty echo 2>/dev/null' EXIT
     trap 'exit 130' INT TERM
 
     define_items
     while true; do
         if ! run_menu; then
-            printf '\e[H\e[2J'
             echo "No changes made."
             exit 0
         fi
