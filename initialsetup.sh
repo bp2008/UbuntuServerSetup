@@ -30,6 +30,7 @@ BACKUP_DIR=/var/backups/initialsetup
 DRY_RUN=0
 NETPLAN_APPLY_PENDING=0
 IN_ALT_SCREEN=0
+CURRENT_TZ=""
 BACKUP_PATH=""
 WARNINGS=()
 ERRORS=()
@@ -169,6 +170,7 @@ declare -A LABEL KIND PARENT ON VALUE HELP UNAVAILABLE
 define_items() {
     local cur_tz
     cur_tz=$(current_timezone)
+    CURRENT_TZ=$cur_tz
 
     LABEL[timezone]="Set time zone"
     KIND[timezone]=timezone; PARENT[timezone]=""; ON[timezone]=1
@@ -236,8 +238,21 @@ item_depth() {
 format_value() {
     case ${KIND[$1]} in
         minutes) printf '%s min' "${VALUE[$1]}" ;;
+        time)    show_time "${VALUE[$1]}" ;;
         *)       printf '%s' "${VALUE[$1]}" ;;
     esac
+}
+
+# The time zone the schedule times are in: the one being set, or else the current one.
+schedule_tz() {
+    local tz=$CURRENT_TZ
+    is_on timezone && tz=${VALUE[timezone]}
+    printf '%s' "${tz#Etc/}"
+}
+
+# show_time HH:MM: prints the time with its time zone, e.g. "03:30 UTC"
+show_time() {
+    printf '%s %s' "$1" "$(schedule_tz)"
 }
 
 # validate_value KEY INPUT: prints the normalized value, or explains the problem on stderr.
@@ -404,7 +419,7 @@ edit_value() {
     local key=$1 input result prompt
     case ${KIND[$key]} in
         timezone) prompt="Time zone (e.g. America/Denver, Europe/London, UTC): " ;;
-        time)     prompt="Time, 24-hour HH:MM: " ;;
+        time)     prompt="Time in $(schedule_tz), 24-hour HH:MM: " ;;
         minutes)  prompt="Minutes (1-720): " ;;
     esac
     show_cursor
@@ -487,7 +502,7 @@ reboot_timing_note() {
     reboot=$(to_minutes "${VALUE[reboot]}")
     gap=$(( (reboot - start + 1440) % 1440 ))   # minutes from upgrade start to reboot
     if (( gap < delay + 30 )); then
-        echo "The reboot time is less than 30 minutes after the latest possible upgrade start. If the upgrade finishes after ${VALUE[reboot]}, its reboot waits a day."
+        echo "The reboot time is less than 30 minutes after the latest possible upgrade start. If the upgrade finishes after $(show_time "${VALUE[reboot]}"), its reboot waits a day."
     elif (( gap > 12 * 60 )); then
         echo "The reboot happens about $(( gap / 60 )) hours after the daily upgrade. Setting the upgrade time an hour or so before the reboot time gets updates applied sooner."
     fi
@@ -495,7 +510,7 @@ reboot_timing_note() {
 
 reboot_warning() {
     printf '%s%sAUTOMATIC REBOOTS:%s%s this server will reboot itself at %s whenever an update requires it%s' \
-        "$C_BOLD" "$C_YEL" "$C_OFF" "$C_YEL" "${VALUE[reboot]}" "$C_OFF"
+        "$C_BOLD" "$C_YEL" "$C_OFF" "$C_YEL" "$(show_time "${VALUE[reboot]}")" "$C_OFF"
 }
 
 show_plan() {
@@ -535,12 +550,12 @@ show_plan() {
         fi
         if is_on upgrade_time; then
             if is_on upgrade_delay; then
-                info "  - run daily at ${VALUE[upgrade_time]}, plus a random delay of up to ${VALUE[upgrade_delay]} minutes"
+                info "  - run daily at $(show_time "${VALUE[upgrade_time]}"), plus a random delay of up to ${VALUE[upgrade_delay]} minutes"
             else
-                info "  - run daily at exactly ${VALUE[upgrade_time]}"
+                info "  - run daily at exactly $(show_time "${VALUE[upgrade_time]}")"
             fi
         else
-            info "  - run daily at Ubuntu's default time (06:00, plus up to 60 minutes)"
+            info "  - run daily at Ubuntu's default time ($(show_time 06:00), plus up to 60 minutes)"
         fi
         if is_on reboot; then
             info "  - $(reboot_warning)"
